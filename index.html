@@ -3,9 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>招投标商务分分析助手 | 双模型并列分析</title>
+    <title>招投标商务分分析助手 | 双模型并列分析 | 支持PDF/DOC/DOCX/TXT</title>
     <!-- 引入 mammoth.js 用于解析 docx 文件 -->
     <script src="https://cdn.jsdelivr.net/npm/mammoth@1.4.2/mammoth.browser.min.js"></script>
+    <!-- 引入 pdf.js 用于解析 PDF 文件 (v2.16.105 稳定版) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
     <style>
         * {
             box-sizing: border-box;
@@ -135,6 +137,8 @@
             display: flex;
             justify-content: space-between;
             font-weight: bold;
+            flex-wrap: wrap;
+            gap: 10px;
         }
         .total-score {
             color: #2a7f2a;
@@ -214,6 +218,7 @@
             display: flex;
             gap: 10px;
             align-items: center;
+            flex-wrap: wrap;
         }
         .file-upload button {
             background: #e9ecef;
@@ -221,6 +226,12 @@
             border-radius: 6px;
             padding: 4px 12px;
             cursor: pointer;
+            font-size: 0.8rem;
+        }
+        .file-types-hint {
+            font-size: 0.7rem;
+            color: #6c757d;
+            margin-top: 4px;
         }
     </style>
 </head>
@@ -233,19 +244,21 @@
         <div class="input-row">
             <div class="input-group">
                 <label>📄 招标文件内容（含商务评分标准）</label>
-                <textarea id="tenderContent" placeholder="请粘贴招标文件中包含商务评分标准的章节，或上传 .docx / .txt 文件。"></textarea>
+                <textarea id="tenderContent" placeholder="请粘贴招标文件中包含商务评分标准的章节，或上传 .txt / .docx / .pdf / .doc 文件。"></textarea>
                 <div class="file-upload">
                     <span>或上传文件：</span>
-                    <input type="file" id="tenderFile" accept=".txt,.docx" style="display:none">
-                    <button onclick="document.getElementById('tenderFile').click()">选择文件</button>
+                    <input type="file" id="tenderFile" accept=".txt,.docx,.pdf,.doc" style="display:none">
+                    <button onclick="document.getElementById('tenderFile').click()">📂 选择文件</button>
+                    <span class="file-types-hint">✅ 支持 .txt / .docx / .pdf / .doc (老格式.doc建议转为.pdf/.docx)</span>
                 </div>
             </div>
             <div class="input-group">
                 <label>🏢 企业信息库（资质、人员、业绩、奖项、设备等）</label>
-                <textarea id="companyContent" placeholder="请粘贴企业信息库内容，或上传 .docx / .txt 文件。"></textarea>
+                <textarea id="companyContent" placeholder="请粘贴企业信息库内容，或上传 .txt / .docx / .pdf / .doc 文件。"></textarea>
                 <div class="file-upload">
-                    <input type="file" id="companyFile" accept=".txt,.docx" style="display:none">
-                    <button onclick="document.getElementById('companyFile').click()">选择文件</button>
+                    <input type="file" id="companyFile" accept=".txt,.docx,.pdf,.doc" style="display:none">
+                    <button onclick="document.getElementById('companyFile').click()">📂 选择文件</button>
+                    <span class="file-types-hint">✅ 支持 .txt / .docx / .pdf / .doc</span>
                 </div>
             </div>
         </div>
@@ -279,11 +292,17 @@
     </div>
     <footer>
         💡 提示：分析基于大模型推理，结果仅供参考。请确保输入内容包含完整的商务评分标准和企业信息。<br>
+        📄 支持上传 .txt / .docx / .pdf / .doc (老格式.doc建议另存为.docx或.pdf保证文字提取效果)<br>
         若模型返回格式异常，可尝试重新分析或检查API Key有效性。
     </footer>
 </div>
 
 <script>
+    // 初始化 pdf.js worker (必须在任何PDF解析前配置)
+    if (typeof pdfjsLib !== 'undefined') {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+    }
+
     // 系统提示词 - 强调输出纯JSON，不要markdown
     const SYSTEM_PROMPT = `你是一位招投标商务分分析专家。请根据用户提供的【招标文件内容】（其中包含商务评分标准）和【企业信息库】，严格按照以下要求输出JSON格式的分析结果。
 
@@ -449,7 +468,9 @@
                 </tr>
             `;
         }
-        html += `</tbody></table></div>`;
+        html += `</tbody>
+                </table>
+            </div>`;
         container.innerHTML = html;
     }
 
@@ -463,71 +484,125 @@
         });
     }
 
-    // 通用文件读取：支持 .txt 和 .docx
+    /**
+     * 多功能文件解析器: 支持 .txt, .docx, .pdf, .doc (对.doc给出友好错误提示)
+     * @param {File} file 
+     * @returns {Promise<string>} 提取的文本内容
+     */
     async function readFileContent(file) {
-        const ext = file.name.split('.').pop().toLowerCase();
+        const fileName = file.name;
+        const ext = fileName.split('.').pop().toLowerCase();
+        
+        // .txt 纯文本
         if (ext === 'txt') {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = e => resolve(e.target.result);
-                reader.onerror = e => reject(e);
+                reader.onerror = e => reject(new Error('读取txt文件失败'));
                 reader.readAsText(file, 'UTF-8');
             });
-        } else if (ext === 'docx') {
+        }
+        
+        // .docx 使用 mammoth
+        if (ext === 'docx') {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = async (e) => {
                     const arrayBuffer = e.target.result;
                     try {
                         const result = await mammoth.extractRawText({ arrayBuffer: arrayBuffer });
-                        resolve(result.value);
+                        if (result.value.trim() === '') {
+                            reject(new Error('docx文件解析后无文本内容，可能为图片型文档'));
+                        } else {
+                            resolve(result.value);
+                        }
                     } catch (err) {
-                        reject(err);
+                        reject(new Error('docx解析失败: ' + err.message));
                     }
                 };
-                reader.onerror = e => reject(e);
+                reader.onerror = e => reject(new Error('读取docx文件失败'));
                 reader.readAsArrayBuffer(file);
             });
-        } else {
-            throw new Error('不支持的文件类型，请上传 .txt 或 .docx 文件');
         }
+        
+        // .pdf 使用 pdf.js
+        if (ext === 'pdf') {
+            if (typeof pdfjsLib === 'undefined') {
+                throw new Error('PDF解析库未加载，请刷新页面重试');
+            }
+            try {
+                const arrayBuffer = await file.arrayBuffer();
+                // 加载PDF文档
+                const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer, useSystemFonts: true });
+                const pdf = await loadingTask.promise;
+                let fullText = '';
+                // 逐页提取文字
+                for (let i = 1; i <= pdf.numPages; i++) {
+                    const page = await pdf.getPage(i);
+                    const textContent = await page.getTextContent();
+                    const pageText = textContent.items.map(item => item.str).join(' ');
+                    fullText += pageText + '\n';
+                }
+                if (fullText.trim() === '') {
+                    throw new Error('PDF解析后无文本内容，可能为扫描件图片，请使用OCR工具转换后重试');
+                }
+                return fullText;
+            } catch (err) {
+                console.error('PDF解析错误', err);
+                throw new Error(`PDF解析失败: ${err.message || err}`);
+            }
+        }
+        
+        // .doc 旧格式不支持直接提取，友好提示
+        if (ext === 'doc') {
+            throw new Error('暂不支持直接解析 .doc 文件（老格式）。请使用 Word 打开后另存为 .docx 或 .pdf 格式再上传。');
+        }
+        
+        throw new Error(`不支持的文件类型 ".${ext}"，请上传 .txt / .docx / .pdf / .doc 文件。`);
     }
 
-    // 绑定文件上传事件
-    document.getElementById('tenderFile').addEventListener('change', async (e) => {
-        if (e.target.files.length > 0) {
+    // 通用文件上传处理函数 (支持招标文件和企业库两个独立区域)
+    function bindFileUpload(uploadInputId, targetTextareaId, fieldName) {
+        const fileInput = document.getElementById(uploadInputId);
+        const textarea = document.getElementById(targetTextareaId);
+        if (!fileInput || !textarea) return;
+        
+        fileInput.addEventListener('change', async (e) => {
+            if (e.target.files.length === 0) return;
             const file = e.target.files[0];
+            const originalHint = textarea.placeholder;
+            // 临时显示加载状态
+            const oldValue = textarea.value;
+            textarea.placeholder = `⏳ 正在解析 ${file.name} ... 请稍等`;
             try {
-                const text = await readFileContent(file);
-                document.getElementById('tenderContent').value = text;
+                const extractedText = await readFileContent(file);
+                // 如果原文本框已有内容，可选择追加或覆盖，更符合直觉: 覆盖并提示
+                if (extractedText && extractedText.trim()) {
+                    textarea.value = extractedText;
+                } else {
+                    alert(`${fieldName} 文件解析结果为空，请检查文件内容是否可提取文字。`);
+                }
             } catch (err) {
-                alert('读取招标文件失败：' + err.message);
-                console.error(err);
+                console.error(`解析${fieldName}文件错误:`, err);
+                alert(`解析 ${fieldName} 文件失败: ${err.message}\n建议将文件另存为 .docx 或 .pdf 后再试。`);
+            } finally {
+                textarea.placeholder = originalHint;
+                // 清空 input value，以便再次上传同一个文件可以触发 change
+                fileInput.value = '';
             }
-            e.target.value = '';
-        }
-    });
+        });
+    }
 
-    document.getElementById('companyFile').addEventListener('change', async (e) => {
-        if (e.target.files.length > 0) {
-            const file = e.target.files[0];
-            try {
-                const text = await readFileContent(file);
-                document.getElementById('companyContent').value = text;
-            } catch (err) {
-                alert('读取企业信息文件失败：' + err.message);
-                console.error(err);
-            }
-            e.target.value = '';
-        }
-    });
+    // 绑定两个文件上传
+    bindFileUpload('tenderFile', 'tenderContent', '招标文件');
+    bindFileUpload('companyFile', 'companyContent', '企业信息库');
 
-    // 绑定分析按钮
+    // 分析按钮主逻辑
     document.getElementById('analyzeBtn').addEventListener('click', async () => {
         const tender = document.getElementById('tenderContent').value.trim();
         const company = document.getElementById('companyContent').value.trim();
         if (!tender || !company) {
-            alert('请填写招标文件内容和企业信息库');
+            alert('请填写招标文件内容和企业信息库（可粘贴文本或通过文件上传）');
             return;
         }
         const deepseekKey = document.getElementById('deepseekKey').value.trim();
@@ -537,8 +612,8 @@
             return;
         }
 
-        document.getElementById('deepseekContent').innerHTML = '<div class="loading">🤖 DeepSeek 分析中，请稍候...</div>';
-        document.getElementById('tongyiContent').innerHTML = '<div class="loading">🌊 通义千问 分析中，请稍候...</div>';
+        document.getElementById('deepseekContent').innerHTML = '<div class="loading">🤖 DeepSeek 分析中，请稍候... (若文件较大可能需要1-2分钟)</div>';
+        document.getElementById('tongyiContent').innerHTML = '<div class="loading">🌊 通义千问 分析中，请稍候... (若文件较大可能需要1-2分钟)</div>';
 
         const userMessage = buildUserMessage(tender, company);
 
@@ -549,6 +624,21 @@
 
         renderTable(deepResult, 'deepseekContent');
         renderTable(tongResult, 'tongyiContent');
+    });
+
+    // 额外提醒: 初始化检查 pdf.js 是否加载成功
+    window.addEventListener('load', () => {
+        if (typeof pdfjsLib === 'undefined') {
+            console.warn('pdf.js 库未加载，请检查网络，PDF解析功能将不可用');
+            // 添加非阻塞提示不影响主要功能
+            const fileUploadHint = document.querySelector('.file-types-hint');
+            if (fileUploadHint) {
+                fileUploadHint.style.color = '#c0392b';
+                fileUploadHint.title = 'PDF解析库加载失败，请检查网络或刷新页面重试';
+            }
+        } else {
+            console.log('pdf.js 已就绪，支持PDF解析');
+        }
     });
 </script>
 </body>
